@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+
+# lsimg: like ls, but for images.
+# Shows a grid of labelled thumbnails directly in your terminal.
+#
+# Works on terminals that speak the kitty graphics protocol, the iTerm2
+# inline-image protocol, OR sixel -- it autodetects which one to use.
+#
+# Inspired by lsix (https://github.com/hackerb9/lsix), but not limited to
+# sixel-only terminals.
+#
+# Requirements: ImageMagick. For kitty-protocol terminals, the `kitten`
+# helper (ships with kitty) is used when available.
+#
+# Version 1.0
+
+set -o pipefail
+
+# ---------------------------------------------------------------------------
+# Tunables (override via environment, e.g. LSIMG_TILESIZE=160 lsimg)
+# ---------------------------------------------------------------------------
+tilesize=${LSIMG_TILESIZE:-120}     # Width/height of each thumbnail tile.
+tilewidth=$tilesize
+tileheight=$tilesize
+width=${LSIMG_WIDTH:-0}             # Screen width in px (0 = autodetect).
+background=${LSIMG_BACKGROUND:-}    # Montage background (auto from terminal).
+foreground=${LSIMG_FOREGROUND:-}    # Label text color (auto from terminal).
+numcolors=256                       # Sixel palette size.
+fontfamily=${LSIMG_FONT:-}          # e.g. Dejavu-Sans (see: magick -list font)
+fontsize=${LSIMG_FONTSIZE:-$((tilewidth/10))}
+timeout=0.3                         # How long to wait for terminal replies (s).
+protocol=${LSIMG_PROTOCOL:-}        # Force: kitty | iterm | sixel (else auto).
+
+# Image extension glob patterns tried when no arguments are given.
+extpatterns=(jpg jpeg png gif webp tiff tif 'p?m' 'x[pb]m' bmp ico svg eps heic avif)
+
+# ---------------------------------------------------------------------------
+# Compatibility shims
+# ---------------------------------------------------------------------------
+if [[ ${BASH_VERSINFO[0]} -lt 4 ]]; then
+    # macOS ships an ancient bash; try to re-exec a newer one.
+    for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+        [[ -x "$b" ]] && exec "$b" "$0" "$@"
+    done
+    echo "lsimg: needs bash >= 4 (try: brew install bash)" >&2
+    exit 1
+fi
+
+# Resolve our own absolute path now, before any cd, so directory recursion
+# works regardless of how we were invoked (PATH name, ./relative, symlink).
+if [[ "$0" == */* ]]; then
+    SELF="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
+else
+    SELF="$(command -v "$0" 2>/dev/null)"
+fi
+
+shopt -s expand_aliases
+if type magick &>/dev/null; then
+    alias convert='magick'
+    alias montage='magick montage'
+elif ! command -v convert montage &>/dev/null; then
+    echo "lsimg: please install ImageMagick" >&2
+    exit 1
+fi
+type gsed &>/dev/null && alias sed='gsed'    # GNU sed on macOS/BSD.
+
+# ImageMagick (esp. on macOS/Homebrew) often has no fonts registered, which
+# breaks -label. If the user didn't pick a font, find a usable font file.
+if [[ -z "$fontfamily" ]] && ! magick -list font 2>/dev/null | grep -q 'Font:'; then
+    for f in /System/Library/Fonts/Supplemental/Arial.ttf \
+             /System/Library/Fonts/Helvetica.ttc \
+             /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+             /usr/share/fonts/TTF/DejaVuSans.ttf \
+             /Library/Fonts/Arial.ttf; do
+        [[ -f "$f" ]] && { fontfamily=$f; break; }
+    done
+fi
+
+# ---------------------------------------------------------------------------
+# Terminal handling
+# ---------------------------------------------------------------------------
+intmux=0
+[[ -n "$TMUX" ]] && intmux=1
+
+cleanup() {
+    stty echo 2>/dev/null
+    exit 0
+}
+trap cleanup SIGINT SIGHUP SIGABRT EXIT
+
+# Ask the terminal a question and read its reply (best effort).
+query() {
+    # $1 = escape to send, $2 = IFS, $3 = terminator char
+    local esc=$1 ifs=$2 term=$3
+    IFS="$ifs" read -a REPLY -r -s -t "$timeout" -d "$term" -p "$esc" >&2
+}
+
+detect_protocol() {
+    [[ -n "$protocol" ]] && return
+
+    # Fast path: environment variables are the most reliable signal.
+    if [[ -n "$KITTY_WINDOW_ID" || "$TERM" == *kitty* || "$TERM_PROGRAM" == ghostty ]]; then
+        protocol=kitty; return
+    fi
+    if [[ "$TERM_PROGRAM" == iTerm.app || "$LC_TERMINAL" == iTerm2 ]]; then
+        protocol=iterm; return
+    fi
+    if [[ "$TERM_PROGRAM" == WezTerm ]]; then
+        protocol=kitty; return     # WezTerm supports kitty graphics.
+    fi
+    if [[ "$TERM_PROGRAM" == vscode ]]; then
+        protocol=iterm; return     # VS Code terminal supports iTerm protocol.
+    fi
+
+    # Slow path: ask the terminal directly. Does it support sixel?
+    stty -echo 2>/dev/null
+    query $'\e[c' ';?c' 'c'
+    stty echo 2>/dev/null
+    local code
+    for code in "${REPLY[@]}"; do
+        [[ $code == 4 ]] && { protocol=sixel; return; }
+    done
+
+    echo "lsimg: could not detect a supported graphics protocol." >&2
+    echo "       Set LSIMG_PROTOCOL=kitty|iterm|sixel to force one." >&2
+    exit 1
+}
+
+# Query screen width (px) and, for sixel, terminal colors/colours.
+autoconfig() {
+    stty -echo 2>/dev/null
+
+    if [[ $width -eq 0 ]]; then
+        # dtterm WindowOps: report text-area size in pixels.
+        query $'\e[14t' ';' 't'
+        if [[ ${REPLY[2]} -gt 0 ]]; then width=${REPLY[2]}; fi
+        [[ $width -eq 0 ]] && width=800
+    fi
+
+    # Pull the terminal's bg/fg so labels blend in.
+    if [[ -z "$background" ]]; then
+        query $'\e]11;?\e\\' ';:/' '\'
+        [[ ${REPLY[1]} =~ ^rgb ]] && background='#'${REPLY[2]}${REPLY[3]}${REPLY[4]%%$'\e'*}
+    fi
+    if [[ -z "$foreground" ]]; then
+        query $'\e]10;?\e\\' ';:/' '\'
+        [[ ${REPLY[1]} =~ ^rgb ]] && foreground='#'${REPLY[2]}${REPLY[3]}${REPLY[4]%%$'\e'*}
+    fi
+
+    stty echo 2>/dev/null
+
+    : "${background:=white}"
+    : "${foreground:=black}"
+
+    # XTerm chokes on sixels wider than 1000px.
+    [[ "$protocol" == sixel && "$TERM" =~ xterm && $width -ge 1000 ]] && width=1000
+
+    tilexspace=$((width/201))
+    tileyspace=$((tilexspace/2))
+    numtiles=$(( width/(tilewidth + 2*tilexspace + 1) ))
+    [[ $numtiles -lt 1 ]] && numtiles=1
+}
+
+# ---------------------------------------------------------------------------
+# Display backends -- each reads a PNG montage on stdin and shows it.
+# ---------------------------------------------------------------------------
+# Wrap an escape sequence for tmux passthrough when needed.
+emit() {
+    if [[ $intmux -eq 1 ]]; then
+        # tmux passthrough: prefix with \ePtmux; and double every \e.
+        local s=${1//$'\e'/$'\e\e'}
+        printf '\ePtmux;%s\e\\' "$s"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+show_kitty() {
+    if command -v kitten &>/dev/null; then
+        kitten icat --align left --stdin yes
+        return
+    fi
+    # Native fallback: transmit PNG (f=100) and display (a=T), chunked b64.
+    local data chunk
+    data=$(base64 | tr -d '\n')
+    local first=1
+    while [[ -n "$data" ]]; do
+        chunk=${data:0:4096}
+        data=${data:4096}
+        local m=1; [[ -z "$data" ]] && m=0
+        if [[ $first -eq 1 ]]; then
+            emit $'\e_Gf=100,a=T,m='"$m;${chunk}"$'\e\\'
+            first=0
+        else
+            emit $'\e_Gm='"$m;${chunk}"$'\e\\'
+        fi
+    done
+    printf '\n'
+}
+
+show_iterm() {
+    local data
+    data=$(base64 | tr -d '\n')
+    emit $'\e]1337;File=inline=1;preserveAspectRatio=1:'"${data}"$'\a'
+    printf '\n'
+}
+
+show_sixel() {
+    convert - -colors "$numcolors" sixel:-
+}
+
+display_row() {
+    case "$protocol" in
+        kitty) show_kitty ;;
+        iterm) show_iterm ;;
+        sixel) show_sixel ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Label handling (borrowed from lsix's approach)
+# ---------------------------------------------------------------------------
+processlabel() {
+    local span=15
+    echo -n "$1" |
+        sed 's|^:||; s|\[0]$||;' | tr '[:cntrl:]' '?' |
+        awk -v span=$span -v ORS="" '
+            function halve(s,  l,h) {
+                l=length(s); h=int(l/2);
+                if (l <= span) return s;
+                return halve(substr(s,1,h)) "\n" halve(substr(s,h+1));
+            }
+            { if (length($0) > span) gsub(/\..?.?.?.?$/, ""); print halve($0); }
+        ' |
+        sed 's|%|%%|g; s|\\|\\\\|g; s|@|\\@|g;'
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+usage() {
+    cat <<-EOF
+	Usage: lsimg [FILES | DIRECTORIES ...]
+
+	Shows thumbnails of images in your terminal (kitty / iTerm2 / sixel).
+	With no arguments, shows images in the current directory.
+
+	Environment overrides:
+	  LSIMG_PROTOCOL   force kitty | iterm | sixel
+	  LSIMG_TILESIZE   thumbnail size in px (default 120)
+	  LSIMG_WIDTH      screen width in px (default: autodetect)
+	  LSIMG_FONT       label font (see: magick -list font)
+	  LSIMG_FONTSIZE   label point size
+	EOF
+}
+
+main() {
+    [[ "$1" == -h || "$1" == --help ]] && { usage; exit 0; }
+
+    detect_protocol
+    autoconfig
+
+    if [[ $# -eq 0 ]]; then
+        shopt -s nullglob nocaseglob
+        local found=() p
+        for p in "${extpatterns[@]}"; do found+=( *."$p" ); done
+        shopt -u nullglob nocaseglob
+        if [[ ${#found[@]} -eq 0 ]]; then
+            echo "lsimg: no images found in $(pwd)" >&2
+            exit 0
+        fi
+        readarray -t < <(printf '%s\n' "${found[@]}" | sort -u)
+        # For multi-frame formats, only show the first frame in directory mode.
+        local x
+        for x in "${!MAPFILE[@]}"; do
+            [[ ${MAPFILE[$x]} =~ \.(gif|webp|avif|heic)$ ]] && MAPFILE[$x]="${MAPFILE[$x]}[0]"
+        done
+        set -- "${MAPFILE[@]}"
+    else
+        # Expand any directory arguments by recursing into them.
+        local nodirs=() arg
+        for arg; do
+            if [[ -d "$arg" ]]; then
+                printf '\n%s:\n' "$arg"
+                ( cd "$arg" && "${BASH:-bash}" "$SELF" )
+            else
+                nodirs+=("$arg")
+            fi
+        done
+        set -- "${nodirs[@]}"
+        [[ $# -eq 0 ]] && exit 0
+    fi
+
+    # Common montage options.
+    local imoptions=(
+        -tile "${numtiles}x1"
+        -geometry "${tilewidth}x${tileheight}>+${tilexspace}+${tileyspace}"
+        -background "$background" -fill "$foreground"
+        -auto-orient
+    )
+    [[ "$protocol" == sixel && $numcolors -gt 16 ]] && imoptions+=( -shadow )
+    [[ -n "$fontfamily" ]] && imoptions+=( -font "$fontfamily" )
+    [[ -n "$fontsize"   ]] && imoptions+=( -pointsize "$fontsize" )
+
+    # Render and display one row of tiles at a time.
+    while [[ $# -gt 0 ]]; do
+        local onerow=() goal=$(( $# - numtiles ))
+        while [[ $# -gt 0 && $# -gt $goal ]]; do
+            onerow+=( -label "$(processlabel "$1")" "$1" )
+            shift
+        done
+        montage "${onerow[@]}" "${imoptions[@]}" png:- | display_row
+    done
+}
+
+main "$@"
