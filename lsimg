@@ -30,6 +30,7 @@ fontfamily=${LSIMG_FONT:-}          # e.g. Dejavu-Sans (see: magick -list font)
 fontsize=${LSIMG_FONTSIZE:-$((tilewidth/10))}
 timeout=0.3                         # How long to wait for terminal replies (s).
 protocol=${LSIMG_PROTOCOL:-}        # Force: kitty | iterm | sixel (else auto).
+transparent=${LSIMG_TRANSPARENT:-0} # 1 = transparent montage bg (see -t flag).
 
 # Image extension glob patterns tried when no arguments are given.
 extpatterns=(jpg jpeg png gif webp tiff tif 'p?m' 'x[pb]m' bmp ico svg eps heic avif)
@@ -137,6 +138,10 @@ autoconfig() {
         [[ $width -eq 0 ]] && width=800
     fi
 
+    # In transparent mode, let the terminal's real background (opaque or not)
+    # show through the montage gaps and behind labels.
+    [[ $transparent -eq 1 ]] && background=none
+
     # Pull the terminal's bg/fg so labels blend in.
     if [[ -z "$background" ]]; then
         query $'\e]11;?\e\\' ';:/' '\'
@@ -240,22 +245,40 @@ processlabel() {
 # ---------------------------------------------------------------------------
 usage() {
     cat <<-EOF
-	Usage: lsimg [FILES | DIRECTORIES ...]
+	Usage: lsimg [OPTIONS] [FILES | DIRECTORIES ...]
 
 	Shows thumbnails of images in your terminal (kitty / iTerm2 / sixel).
 	With no arguments, shows images in the current directory.
 
+	Options:
+	  -t, --transparent   transparent montage background, so a transparent
+	                      terminal shows through (best on kitty / iTerm2)
+	  -h, --help          show this help
+
 	Environment overrides:
-	  LSIMG_PROTOCOL   force kitty | iterm | sixel
-	  LSIMG_TILESIZE   thumbnail size in px (default 120)
-	  LSIMG_WIDTH      screen width in px (default: autodetect)
-	  LSIMG_FONT       label font (see: magick -list font)
-	  LSIMG_FONTSIZE   label point size
+	  LSIMG_PROTOCOL      force kitty | iterm | sixel
+	  LSIMG_TRANSPARENT   1 = transparent background (same as -t)
+	  LSIMG_TILESIZE      thumbnail size in px (default 120)
+	  LSIMG_WIDTH         screen width in px (default: autodetect)
+	  LSIMG_FONT          label font (see: magick -list font)
+	  LSIMG_FONTSIZE      label point size
 	EOF
 }
 
 main() {
-    [[ "$1" == -h || "$1" == --help ]] && { usage; exit 0; }
+    # Parse options (anything after the first non-option is treated as a file).
+    local args=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)        usage; exit 0 ;;
+            -t|--transparent) transparent=1; export LSIMG_TRANSPARENT=1 ;;
+            --)               shift; args+=( "$@" ); break ;;
+            -*)               echo "lsimg: unknown option '$1'" >&2; usage; exit 1 ;;
+            *)                args+=( "$1" ) ;;
+        esac
+        shift
+    done
+    set -- "${args[@]}"
 
     detect_protocol
     autoconfig
@@ -298,7 +321,7 @@ main() {
         -background "$background" -fill "$foreground"
         -auto-orient
     )
-    [[ "$protocol" == sixel && $numcolors -gt 16 ]] && imoptions+=( -shadow )
+    [[ "$protocol" == sixel && $numcolors -gt 16 && $transparent -eq 0 ]] && imoptions+=( -shadow )
     [[ -n "$fontfamily" ]] && imoptions+=( -font "$fontfamily" )
     [[ -n "$fontsize"   ]] && imoptions+=( -pointsize "$fontsize" )
 
